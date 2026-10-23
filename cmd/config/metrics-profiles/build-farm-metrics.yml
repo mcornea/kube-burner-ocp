@@ -23,3 +23,93 @@
 
 - query: sum(rate(etcd_requests_total{resource="events", operation=~"get|list|listWithCount"}[2m]))
   metricName: etcdEventReadRate
+
+# cgroup memory charge (usage/working-set/residual) — complements the RSS-based
+# memory-* metrics above; the residual (usage - rss - cache) exposes retained
+# anonymous memory that RSS cannot see
+- query: max(max_over_time(topk(3, sum(container_memory_usage_bytes{name!="", namespace="openshift-kube-apiserver"}) by (pod))[{{.elapsed}}:]))
+  metricName: max-memory-usage-kube-apiserver
+
+- query: max(max_over_time(topk(3, sum(container_memory_working_set_bytes{name!="", namespace="openshift-kube-apiserver"}) by (pod))[{{.elapsed}}:]))
+  metricName: max-memory-workingset-kube-apiserver
+
+- query: max(max_over_time(topk(3, (sum(container_memory_usage_bytes{name!="", namespace="openshift-kube-apiserver"}) by (pod)) - (sum(container_memory_rss{name!="", namespace="openshift-kube-apiserver"}) by (pod)) - (sum(container_memory_cache{name!="", namespace="openshift-kube-apiserver"}) by (pod)))[{{.elapsed}}:]))
+  metricName: max-kas-residual-memory
+
+- query: max(max_over_time(container_memory_usage_bytes{id="/kubepods.slice"}[{{.elapsed}}:]) and on (node) kube_node_role{role="master"})
+  metricName: max-cgroupMemoryUsage-KubePods-Masters
+
+- query: max(max_over_time((container_memory_usage_bytes{id="/kubepods.slice"} - container_memory_rss{id="/kubepods.slice"} - container_memory_cache{id="/kubepods.slice"})[{{.elapsed}}:]) and on (node) kube_node_role{role="master"})
+  metricName: max-kubepods-residual-memory
+
+# etcd DB read-back in 4KiB page equivalents/s — the eviction/re-fault storm
+# metric (cgroup block-I/O reads of etcd pods); the non-etcd top namespace is
+# the control showing the storm is etcd-specific
+- query: avg(avg_over_time((sum(rate(container_fs_reads_bytes_total{namespace="openshift-etcd",pod=~"etcd-.*"}[2m])) / 4096)[{{.elapsed}}:]))
+  metricName: avg-etcd-readback-4kpageequiv
+
+- query: max(max_over_time((sum(rate(container_fs_reads_bytes_total{namespace="openshift-etcd",pod=~"etcd-.*"}[2m])) / 4096)[{{.elapsed}}:]))
+  metricName: max-etcd-readback-4kpageequiv
+
+- query: max(max_over_time((sum by (pod) (rate(container_fs_reads_bytes_total{namespace="openshift-etcd",pod=~"etcd-.*"}[2m])) / 4096)[{{.elapsed}}:]))
+  metricName: max-etcd-readback-4kpageequiv-pod
+
+- query: max(max_over_time((topk(1, sum by (namespace) (rate(container_fs_reads_bytes_total{namespace!="",namespace!="openshift-etcd"}[2m])) / 4096))[{{.elapsed}}:]))
+  metricName: max-non-etcd-readback-4kpageequiv
+
+# cgroup memory charge metrics — RSS-based metrics above are blind to
+# retained anonymous memory (charged-but-unmapped pages, e.g. THP folios
+# queued for deferred split after partial madvise), which is only visible
+# as the gap between cgroup usage and RSS. See kasResidualMemory.
+- query: container_memory_usage_bytes{namespace="openshift-kube-apiserver",container="kube-apiserver"}
+  metricName: containerMemoryUsage-kube-apiserver
+
+- query: container_memory_working_set_bytes{namespace="openshift-kube-apiserver",container="kube-apiserver"}
+  metricName: containerMemoryWorkingSet-kube-apiserver
+
+- query: container_memory_usage_bytes{id="/kubepods.slice"}
+  metricName: cgroupMemoryUsage-KubePods
+
+- query: container_memory_working_set_bytes{id="/kubepods.slice"}
+  metricName: cgroupMemoryWorkingSet-KubePods
+
+- query: container_memory_usage_bytes{namespace="openshift-kube-apiserver",container="kube-apiserver"} - container_memory_rss{namespace="openshift-kube-apiserver",container="kube-apiserver"} - container_memory_cache{namespace="openshift-kube-apiserver",container="kube-apiserver"}
+  metricName: kasResidualMemory
+
+- query: container_memory_usage_bytes{id="/kubepods.slice"} - container_memory_rss{id="/kubepods.slice"} - container_memory_cache{id="/kubepods.slice"}
+  metricName: kubepodsResidualMemory
+
+# Container filesystem read-back in 4KiB page equivalents/s (cadvisor
+# container_fs_reads_bytes_total, cgroup v2 io.stat block-I/O reads) — proxy
+# for evicted pages re-faulted from disk. The 5.0 build-farm thrash signature:
+# etcd DB pages evicted at kubepods ceiling pins are re-read in 30-60 MiB/s
+# bursts; MADV_RANDOM (etcd PR #397) reduces it to a trickle. Mirrors the
+# read-back panels in build-farm-dashboard-comprehensive.json (5m rate window
+# there; 2m here to match this profile's convention).
+- query: sum by (pod) (rate(container_fs_reads_bytes_total{namespace="openshift-etcd",pod=~"etcd-.*"}[2m])) / 4096
+  metricName: etcdReadBack-4kPageEquiv
+
+- query: sum(rate(container_fs_reads_bytes_total{namespace="openshift-etcd",pod=~"etcd-.*"}[2m])) / 4096
+  metricName: etcdReadBack-4kPageEquiv-total
+
+- query: sum by (namespace) (rate(container_fs_reads_bytes_total{namespace!="",namespace!="openshift-etcd"}[2m])) / 4096
+  metricName: readBack-4kPageEquiv-byNamespace
+
+# etcd leader role per member (etcd_server_is_leader: 1 = leader, 0 =
+# follower) — the leader owns the WAL fsyncs and backend commits, and the
+# operator's DefragController transfers leadership before defragging, so
+# latency/read-back attribution needs to know who was leader when.
+# State-timeline panel in build-farm-dashboard.json.
+- query: sum by (pod) (etcd_server_is_leader)
+  metricName: etcdIsLeader
+
+# Per-component cgroup memory charge on masters, by namespace: usage and
+# residual (usage - rss - cache). Attributes the kubepods.slice ceiling pins
+# to components — the kas residual is the known 5.0 driver. Usage sums toward
+# cgroupMemoryUsage-KubePods; residual isolates the charged-but-unmapped part.
+# Composition panel in build-farm-dashboard.json.
+- query: sum by (namespace, node) (container_memory_usage_bytes{name!="",container!~"POD|",namespace=~"openshift-.*|cilium|stackrox|calico.*|tigera.*"} and on (node) kube_node_role{role="master"})
+  metricName: containerMemoryUsage-namespaces-Masters
+
+- query: sum by (namespace, node) ((container_memory_usage_bytes{name!="",container!~"POD|",namespace=~"openshift-.*|cilium|stackrox|calico.*|tigera.*"} - container_memory_rss{name!="",container!~"POD|",namespace=~"openshift-.*|cilium|stackrox|calico.*|tigera.*"} - container_memory_cache{name!="",container!~"POD|",namespace=~"openshift-.*|cilium|stackrox|calico.*|tigera.*"}) and on (node) kube_node_role{role="master"})
+  metricName: containerMemoryResidual-namespaces-Masters
