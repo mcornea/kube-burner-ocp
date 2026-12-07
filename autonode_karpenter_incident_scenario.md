@@ -1,0 +1,87 @@
+# Karpenter analogue for high-NodePool CAS incidents
+
+This scenario uses the existing `kube-burner-ocp autonode` workload to exercise Karpenter with the two failure shapes reported in OCPBUGS-142416 and OCPBUGS-135209. It tests analogous symptoms; Karpenter does not use the CAS/CAPI binpacking or `DeleteNodes` code paths.
+
+## Failure shapes to model
+
+| CAS incident | Karpenter analogue | Main signal |
+|---|---|---|
+| OCPBUGS-142416: around 100–250 MachineDeployments and 5.6k–8.7k pending pods; CAS binpacking exceeded its time limit and emitted no scale-up decision, even with QPS/Burst 50/100. | 100 compatible NodePools and a 5,600-pod pending batch. | Does Karpenter create NodeClaims and clear pending pods, or does provisioning stop while eligible capacity remains? |
+| OCPBUGS-135209: the same unregistered Machine was repeatedly charged against a CAS node-group target during scale-down. | One controlled NodeClaim registration failure during concurrent provisioning/churn, followed by a PDB-protected voluntary disruption. | Is recovery isolated to the failing NodeClaim, and does Karpenter preserve healthy capacity and respect the PDB? |
+
+## Prerequisites
+
+Use a dedicated performance HCP with Karpenter enabled. Create 100 NodePools from [nodepool-template.yml](examples/autonode-incident/nodepool-template.yml), named `autonode-incident-001` through `autonode-incident-100`:
+
+```bash
+for i in $(seq -w 1 100); do
+  sed "s/POOL_ID/${i}/g" examples/autonode-incident/nodepool-template.yml
+done | oc apply -f -
+```
+
+The template uses the cluster's existing EC2NodeClass and the same on-demand `m6i.xlarge` requirement. Each pool has `limits.cpu: "4"`, capping it at roughly one instance and the test at about 100 instances total. Adjust the instance type and limit together if the test cluster uses a different type.
+
+Wait until all 100 NodePools are Ready and confirm the cluster has no NodeClaims from this test before starting kube-burner. Clean up between phases so old pods and NodeClaims do not change the next result.
+
+All NodePools must have the `autonode: "true"` template label so the workload's NodeClaim latency measurement can find the created claims. For the pending-batch phase, all 100 pools must be compatible with the same pods. Run this phase in a guest with no other schedulable worker pool, so the unpinned pods remain pending for Karpenter to handle.
+
+The 100 NodePool resources are setup for the test; the workload files below create pods and API objects. `autonode` automatically enables the NodeClaim latency measurement when Karpenter CRDs are present.
+
+## Phase 1: high-cardinality pending-pod batch
+
+Run `waves_karpenter_incident_100pool_pending`. It creates 100 workload iterations, each with 56 pods requesting 10m CPU and no single-pool selector: **5,600 pods / 56 requested vCPU total**. Each iteration also creates 10 Secrets, 10 ConfigMaps, 5 Services, 2 Routes, and 2 NetworkPolicies, adding about 2,900 auxiliary objects across the run. This provides both a large pending batch and API write/watch activity while bounding CPU demand and node count.
+
+```bash
+./kube-burner-ocp autonode \
+  --waves-config waves_karpenter_incident_100pool_pending \
+  --qps 50 --burst 100 --job-pause 10m --local-indexing
+```
+
+The 50/100 values here control kube-burner's workload client. They do not change Karpenter's own client settings. Keep Karpenter settings constant and record them with the run.
+
+The waves generate a large write burst and sustained watch/reconciliation traffic. If the test also needs sustained read pressure, add a fixed-rate GET/LIST client for Pods, Nodes, NodePools, and NodeClaims during the run, keeping its rate identical between repetitions. Record this separately from the kube-burner write load.
+
+## Phase 2: fan out across all 100 pools
+
+Run `waves_karpenter_incident_100pool_fanout`. Each of its 100 iterations targets a different NodePool and creates six 500m pods. With the one-instance-per-pool limit, this should create up to 100 NodeClaims and stresses many independent pool reconciliations.
+
+Start with three churn cycles on 20% of the iterations. Use a 45s delete-to-recreate delay so the NodePool's 30s `consolidateAfter` can elapse and exercise scale-down. If the cluster remains healthy, repeat at 55%, matching the stronger churn level in the existing `waves_spike_repro` profile.
+
+```bash
+./kube-burner-ocp autonode \
+  --waves-config waves_karpenter_incident_100pool_fanout \
+  --qps 50 --burst 100 --job-pause 1m \
+  --churn-cycles 3 --churn-percent 20 --churn-delay 4m \
+  --churn-delete-delay 45s --local-indexing
+```
+
+## Phase 3: failed registration and PDB behavior
+
+Repeat the fanout run and introduce **one** controlled failure on a newly launched instance before it registers as a Node. Keep the remaining 99 pools available. Do not repeatedly terminate replacement instances; one failure keeps the retry and recovery timing interpretable.
+
+For a separate voluntary-disruption pass, apply [pdb-anchor.yml](examples/autonode-incident/pdb-anchor.yml) after pool 001 has a node. The anchor pod is pinned to that pool and protected by a PDB. Churn the other workload pods and observe whether Karpenter blocks disruption of the anchor node while continuing to manage the other pools.
+
+```bash
+oc apply -f examples/autonode-incident/pdb-anchor.yml
+```
+
+The registration-failure and PDB passes are separate from the pending-batch run. This makes a stuck NodeClaim, a capacity limit, and a PDB-blocked drain distinguishable in the results.
+
+After collecting results, remove the PDB anchor first, then the generated NodePools. Kube-burner garbage-collects its workload resources by default.
+
+```bash
+oc delete -f examples/autonode-incident/pdb-anchor.yml
+oc delete nodepools -l perfscale.openshift.io/incident=karpenter-autonode
+```
+
+## Observe and judge
+
+- **Provisioning:** pending-pod duration, NodeClaim create rate, and `Launched`, `Registered`, `Initialized`, and `Ready` transitions. Record time to first NodeClaim and time until pending pods clear or reach the configured capacity limit.
+- **Failure recovery:** failed NodeClaim count, retries, events, controller errors, and whether the failure remains isolated to the selected pool. Healthy NodeClaims should remain available.
+- **Disruption:** PDB `disruptionsAllowed`, Karpenter `DisruptionBlocked` events, pod readiness, and nodes stuck cordoned or draining.
+- **Control plane:** API request rate and latency by verb/resource, 429/5xx responses, kube-apiserver CPU/memory, and etcd latency. The wave files create API write load; use any additional GET/LIST generator as a separately recorded pressure level.
+- **Cloud provider:** Karpenter cloud-provider call duration and errors, so EC2 delays are separated from API-server or controller delays.
+
+Treat the run as evidence for Karpenter resilience if NodeClaims continue to be created while compatible capacity remains, the failed registration is contained, and PDB-protected workloads stay available during voluntary disruption. If the configured NodePool CPU limit is reached, remaining pending pods are expected and should not be counted as a controller failure.
+
+CAS-specific `/convert`, `Machine` OwnerRef, `MachineDeployment` replica decrements, and the CAS `maxBinpackingDuration` are not reproduced by this workload. Report the Karpenter result as an analogous high-pool-count stress test, and retain the CAS incident thresholds as context.

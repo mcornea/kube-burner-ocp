@@ -1,0 +1,49 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: autonode-incident-pdb-anchor
+  labels:
+    security.openshift.io/scc.podSecurityLabelSync: "false"
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: privileged
+    pod-security.kubernetes.io/warn: privileged
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: autonode-incident-pdb-anchor
+  namespace: autonode-incident-pdb-anchor
+  labels:
+    app: autonode-incident-pdb-anchor
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: autonode-incident-pdb-anchor
+  template:
+    metadata:
+      labels:
+        app: autonode-incident-pdb-anchor
+    spec:
+      nodeSelector:
+        karpenter.sh/nodepool: autonode-incident-001
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: pause
+          image: quay.io/prometheus/busybox
+          command: ["sleep", "inf"]
+          resources:
+            requests:
+              cpu: 100m
+          imagePullPolicy: IfNotPresent
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: autonode-incident-pdb-anchor
+  namespace: autonode-incident-pdb-anchor
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: autonode-incident-pdb-anchor

@@ -4,6 +4,8 @@
 
 The goal of this testing is to validate the performance, scalability and stability of the **AutoNode** feature (powered by Karpenter) on ROSA Hosted Control Planes (HCP). This plan focuses on verifying the efficiency of node provisioning, the impact of scale on the Karpenter controller, and the interaction between Karpenter and the Hosted Control Plane's Vertical Pod Autoscaler (VPA).
 
+For the high-NodePool incident analogue using the existing autonode workload, see [Karpenter high-NodePool incident scenario](autonode_karpenter_incident_scenario.md).
+
 ### Goals
 
 * **G1 — Provisioning Latency:** Measure AutoNode provisioning latency (pending pod → node Ready).
