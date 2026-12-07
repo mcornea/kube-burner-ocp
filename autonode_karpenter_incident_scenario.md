@@ -27,33 +27,44 @@ All NodePools must have the `autonode: "true"` template label so the workload's 
 
 The 100 NodePool resources are setup for the test; the workload files below create pods and API objects. `autonode` automatically enables the NodeClaim latency measurement when Karpenter CRDs are present.
 
-## Phase 1: high-cardinality pending-pod batch
+## Run through the Karpenter wrapper
 
-Run `waves_karpenter_incident_100pool_pending`. It creates 100 workload iterations, each with 56 pods requesting 10m CPU and no single-pool selector: **5,600 pods / 56 requested vCPU total**. Each iteration also creates 10 Secrets, 10 ConfigMaps, 5 Services, 2 Routes, and 2 NetworkPolicies, adding about 2,900 auxiliary objects across the run. This provides both a large pending batch and API write/watch activity while bounding CPU demand and node count.
+Use `e2e-benchmarking/workloads/kube-burner-ocp-wrapper/karpenter_run.sh` to launch each phase. Its first argument is the waves-config name without `.yml`; the second is `true` or `false` for churn; the optional third argument sets the churn duration. Run it from the wrapper directory:
 
 ```bash
-./kube-burner-ocp autonode \
-  --waves-config waves_karpenter_incident_100pool_pending \
-  --qps 50 --burst 100 --job-pause 10m --local-indexing
+cd ~/git/e2e-benchmarking/workloads/kube-burner-ocp-wrapper
+bash karpenter_run.sh waves_karpenter_incident_100pool_pending
 ```
 
-The 50/100 values here control kube-burner's workload client. They do not change Karpenter's own client settings. Keep Karpenter settings constant and record them with the run.
+The script sets kube-burner QPS and Burst to 500, enables GC metrics, sets a 20-minute pod-ready threshold, indexes results in OpenSearch, and writes a timestamped log. It also runs `oc delete co insights` before kube-burner starts, so account for that cluster change when scheduling the run.
+
+The local script invokes `run.sh` with Bash xtrace enabled. Disable xtrace there (`bash -x run.sh` → `bash run.sh`) before running or sharing logs, because xtrace can expose command arguments and environment values.
+
+The wrapper downloads kube-burner-ocp 1.13.2 by default. These scenario waves are embedded in the kube-burner-ocp binary at build time, so the downloaded binary must include them. If the release binary does not contain these wave names, build/package a binary from the branch containing the new configs and set `KUBE_BURNER_URL` to that archive before invoking the wrapper. The wrapper always downloads the binary; setting only `KUBE_DIR` will not select a local build.
+
+## Phase 1: high-cardinality pending-pod batch
+
+The wrapper command above runs `waves_karpenter_incident_100pool_pending`. It creates 100 workload iterations, each with 56 pods requesting 10m CPU and no single-pool selector: **5,600 pods / 56 requested vCPU total**. Each iteration also creates 10 Secrets, 10 ConfigMaps, 5 Services, 2 Routes, and 2 NetworkPolicies, adding about 2,900 auxiliary objects across the run. This provides both a large pending batch and API write/watch activity while bounding CPU demand and node count.
+
+The wrapper's 500/500 values control kube-burner's workload client; they do not change Karpenter's own client settings. Keep Karpenter settings constant and record them with the run.
 
 The waves generate a large write burst and sustained watch/reconciliation traffic. If the test also needs sustained read pressure, add a fixed-rate GET/LIST client for Pods, Nodes, NodePools, and NodeClaims during the run, keeping its rate identical between repetitions. Record this separately from the kube-burner write load.
 
 ## Phase 2: fan out across all 100 pools
 
-Run `waves_karpenter_incident_100pool_fanout`. Each of its 100 iterations targets a different NodePool and creates six 500m pods. With the one-instance-per-pool limit, this should create up to 100 NodeClaims and stresses many independent pool reconciliations.
-
-Start with three churn cycles on 20% of the iterations. Use a 45s delete-to-recreate delay so the NodePool's 30s `consolidateAfter` can elapse and exercise scale-down. If the cluster remains healthy, repeat at 55%, matching the stronger churn level in the existing `waves_spike_repro` profile.
+Run the fanout config with churn disabled first. Each of its 100 iterations targets a different NodePool and creates six 500m pods. With the one-instance-per-pool limit, this should create up to 100 NodeClaims and stress many independent pool reconciliations.
 
 ```bash
-./kube-burner-ocp autonode \
-  --waves-config waves_karpenter_incident_100pool_fanout \
-  --qps 50 --burst 100 --job-pause 1m \
-  --churn-cycles 3 --churn-percent 20 --churn-delay 4m \
-  --churn-delete-delay 45s --local-indexing
+bash karpenter_run.sh waves_karpenter_incident_100pool_fanout
 ```
+
+For the optional churn pass, use the wrapper's built-in profile:
+
+```bash
+bash karpenter_run.sh waves_karpenter_incident_100pool_fanout true 7200s
+```
+
+That profile churns 50% of iterations, waits 180s after deletion before recreation, and runs for two hours by default. The current `karpenter_run.sh` does not expose the earlier suggested three-cycle/20%/45s profile; use the wrapper's configured values for reproducible runs unless the wrapper is deliberately changed.
 
 ## Phase 3: failed registration and PDB behavior
 
@@ -65,7 +76,7 @@ For a separate voluntary-disruption pass, apply [pdb-anchor.yml](examples/autono
 oc apply -f examples/autonode-incident/pdb-anchor.yml
 ```
 
-The registration-failure and PDB passes are separate from the pending-batch run. This makes a stuck NodeClaim, a capacity limit, and a PDB-blocked drain distinguishable in the results.
+The registration-failure and PDB passes are separate from the pending-batch run. This makes a stuck NodeClaim, a capacity limit, and a PDB-blocked drain distinguishable in the results. Launch these phases through `karpenter_run.sh` with the applicable fanout config and churn disabled unless churn is the variable being tested.
 
 After collecting results, remove the PDB anchor first, then the generated NodePools. Kube-burner garbage-collects its workload resources by default.
 
