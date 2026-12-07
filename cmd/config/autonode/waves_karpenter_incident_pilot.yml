@@ -1,0 +1,12 @@
+# Small end-to-end preflight: one pinned pod, with one of each helper object.
+delay: 0s
+stress:
+  secrets: 1
+  configmaps: 1
+  services: 1
+  routes: 1
+  networkPolicies: 1
+waves:
+- pods: 1
+  cpuRequest: "500m"
+  nodepool: autonode-incident-pilot

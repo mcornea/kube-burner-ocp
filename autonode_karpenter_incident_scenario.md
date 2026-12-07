@@ -52,6 +52,32 @@ The local script invokes `run.sh` with Bash xtrace enabled. Disable xtrace there
 
 The wrapper downloads kube-burner-ocp 1.13.2 by default. These scenario waves are embedded in the kube-burner-ocp binary at build time, so the downloaded binary must include them. If the release binary does not contain these wave names, build/package a binary from the branch containing the new configs and set `KUBE_BURNER_URL` to that archive before invoking the wrapper. The wrapper always downloads the binary; setting only `KUBE_DIR` will not select a local build.
 
+## Small end-to-end pilot
+
+Before the full run, create one pilot NodePool from the same template and wait for it to be Ready:
+
+```bash
+sed 's/POOL_ID/pilot/g' examples/autonode-incident/nodepool-template.yml | oc apply -f -
+oc wait --for=condition=Ready nodepool/autonode-incident-pilot --timeout=15m
+```
+
+The [pilot waves file](cmd/config/autonode/waves_karpenter_incident_pilot.yml) creates one 500m pod pinned to that pool, plus one Secret, ConfigMap, Service, Route, and the two NetworkPolicies. Use a kube-burner-ocp binary that embeds this profile and is compatible with the branch's kube-burner dependency, then run it with local indexing:
+
+```bash
+KUBECONFIG="$HOME/rosa-create/autonode/hc_kubeconfig" /path/to/kube-burner-ocp autonode \
+  --waves-config waves_karpenter_incident_pilot \
+  --qps=500 --burst=500 --gc=true --gc-metrics=true \
+  --local-indexing --alerting=false --pod-ready-threshold=20m
+```
+
+Confirm the pod reaches Ready and the NodeClaim reaches `Ready=True`, then confirm kube-burner garbage-collects the workload namespace. Remove the pilot NodePool and wait for its NodeClaim and node to terminate before creating the 100 test pools:
+
+```bash
+oc delete nodepool autonode-incident-pilot
+```
+
+This short pilot validates the provisioning and measurement path, not performance. Some scrape-profile queries may return no samples in its brief collection window.
+
 ## Phase 1: high-cardinality pending-pod batch
 
 The wrapper command above runs `waves_karpenter_incident_100pool_pending`. It creates 100 workload iterations, each with 56 pods requesting 10m CPU and no single-pool selector: **5,600 pods / 56 requested vCPU total**. Each iteration also creates 10 Secrets, 10 ConfigMaps, 5 Services, 2 Routes, and 2 NetworkPolicies, adding about 2,900 auxiliary objects across the run. This provides both a large pending batch and API write/watch activity while bounding CPU demand and node count.
