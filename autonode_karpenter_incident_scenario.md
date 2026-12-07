@@ -11,7 +11,17 @@ This scenario uses the existing `kube-burner-ocp autonode` workload to exercise 
 
 ## Prerequisites
 
-Use a dedicated performance HCP with Karpenter enabled. Create 100 NodePools from [nodepool-template.yml](examples/autonode-incident/nodepool-template.yml), named `autonode-incident-001` through `autonode-incident-100`:
+Use a dedicated performance HCP with Karpenter enabled. Create the test `OpenshiftEC2NodeClass` and wait for AutoNode to reconcile its derived AWS `EC2NodeClass`:
+
+```bash
+oc apply -f examples/autonode-incident/openshift-ec2nodeclass.yml
+oc wait --for=condition=Ready openshiftec2nodeclass/autonode-incident --timeout=15m
+oc wait --for=condition=Ready ec2nodeclass.karpenter.k8s.aws/autonode-incident --timeout=15m
+```
+
+The manifest selects subnets and security groups tagged with discovery ID `2ui5ra9ccstd2f4otsogf4c4qcm4jt38`. Confirm that this is the discovery tag on the target cluster's subnets and security groups before applying it. AutoNode creates the derived `EC2NodeClass`; the manifest does not create that AWS-provider resource directly.
+
+Then create 100 NodePools from [nodepool-template.yml](examples/autonode-incident/nodepool-template.yml), named `autonode-incident-001` through `autonode-incident-100`:
 
 ```bash
 for i in $(seq -w 1 100); do
@@ -19,7 +29,7 @@ for i in $(seq -w 1 100); do
 done | oc apply -f -
 ```
 
-The template uses the cluster's existing EC2NodeClass and the same on-demand `m6i.xlarge` requirement. Each pool has `limits.cpu: "4"`, capping it at roughly one instance and the test at about 100 instances total. Adjust the instance type and limit together if the test cluster uses a different type.
+The template uses the `autonode-incident` EC2NodeClass derived from the manifest above and the on-demand `m6i.xlarge` requirement. Each pool has `limits.cpu: "4"`, capping it at roughly one instance and the test at about 100 instances total. Adjust the instance type and limit together if the test cluster uses a different type.
 
 Wait until all 100 NodePools are Ready and confirm the cluster has no NodeClaims from this test before starting kube-burner. Clean up between phases so old pods and NodeClaims do not change the next result.
 
@@ -83,6 +93,12 @@ After collecting results, remove the PDB anchor first, then the generated NodePo
 ```bash
 oc delete -f examples/autonode-incident/pdb-anchor.yml
 oc delete nodepools -l perfscale.openshift.io/incident=karpenter-autonode
+```
+
+Wait until the test NodePools and their NodeClaims are gone, then delete the `OpenshiftEC2NodeClass`. AutoNode will clean up its derived `EC2NodeClass`:
+
+```bash
+oc delete openshiftec2nodeclass autonode-incident
 ```
 
 ## Observe and judge

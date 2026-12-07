@@ -1,0 +1,11 @@
+apiVersion: karpenter.hypershift.openshift.io/v1
+kind: OpenshiftEC2NodeClass
+metadata:
+  name: autonode-incident
+spec:
+  securityGroupSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: 2ui5ra9ccstd2f4otsogf4c4qcm4jt38
+  subnetSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: 2ui5ra9ccstd2f4otsogf4c4qcm4jt38
